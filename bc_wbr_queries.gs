@@ -19,144 +19,141 @@ function runAllQueries() {
 }
 
 // ============================================================================
-// 1. ZAKŁADKA: BC
+// 1. ZAKŁADKA: BC (OPTIMIZED)
 // ============================================================================
 function runQuery_BC() {
   const queryBC = `
     -- ============================================================================
-    -- BC WBR - MONTHLY QUERY (HYBRID LOGIC + v3 + p_creation_date)
+    -- BC WBR - MONTHLY QUERY (OPTIMIZED)
+    -- Zakres: 4 ostatnie pełne miesiące, stałe daty => partition pruning
     -- ============================================================================
 
-    WITH date_filter AS (
+    WITH orders_agg AS (
         SELECT
-            DATE_SUB(CURRENT_DATE(), INTERVAL 14 MONTH) AS min_date,
-            DATE(DATE_TRUNC(CURRENT_DATE(), MONTH)) AS current_month_start
+            o.store_id,
+            o.store_name,
+            DATE_TRUNC(DATE(o.p_creation_date), MONTH) AS month,
+            SUM(o.order_total_purchase_eur) AS total_purchase,
+            COUNT(DISTINCT o.order_id) AS orders
+        FROM \`fulfillment-dwh-production.curated_data_shared_glovo.order_descriptors__order_descriptors_v3\` o
+        WHERE o.order_final_status = 'DeliveredStatus'
+          AND o.order_vertical = 'Food'
+          AND o.order_country_code = 'PL'
+          AND DATE(o.p_creation_date) >= DATE_SUB(DATE_TRUNC(CURRENT_DATE(), MONTH), INTERVAL 4 MONTH)
+          AND DATE(o.p_creation_date) <  DATE_TRUNC(CURRENT_DATE(), MONTH)
+        GROUP BY 1, 2, 3
     ),
 
-    store_name_mapping AS (
-        SELECT
-            store_name,
-            CASE
-                WHEN store_name IN ("McDonald's", 'McDonalds')                                  THEN "McDonald's"
-                WHEN store_name = 'KFC'                                                         THEN 'KFC'
-                WHEN store_name IN ('Zahir Kebab', 'Zahid Kebab', 'Noor Kebab',
-                                    'Ryżowa Buła', 'Rollo Pizza Express')                         THEN 'Zahir Kebab'
-                WHEN store_name IN ('Pasibus', 'Pasibus Galeria Arkadia')                         THEN 'Pasibus'
-                WHEN store_name IN ('Pizza Hut', 'Zapiekarony od Pizza Hut')                      THEN 'Pizza Hut'
-                WHEN store_name LIKE 'Domino%Pizza%'                                              THEN "Domino's Pizza"
-                WHEN store_name LIKE '%Burger King%'                                              THEN 'Burger King'
-                WHEN store_name IN ('MAX Premium Burgers', 'Zielone Menu z MAX')                  THEN 'MAX Premium Burgers'
-                ELSE NULL
-            END AS normalized_store_name
-        FROM (
-            SELECT DISTINCT store_name
-            FROM \`fulfillment-dwh-production.curated_data_shared_glovo.order_descriptors__order_descriptors_v3\`
-            WHERE order_country_code = 'PL' AND order_vertical = 'Food'
-              AND DATE(p_creation_date) >= DATE_SUB(CURRENT_DATE(), INTERVAL 14 MONTH)
-        )
+    seg AS (
+        SELECT store_id, ANY_VALUE(email) AS email
+        FROM \`fulfillment-dwh-production.curated_data_shared_glovo.exported__partner_segmentation_daily_partner_segmentation\`
+        WHERE p_end_date IS NULL
+        GROUP BY 1
     ),
 
     orders AS (
         SELECT
             o.store_name,
             seg.email,
-            CASE
-                WHEN o.store_name = 'Pasibus' THEN 'Big Chain'
-                ELSE map.team
-            END AS team,
-            DATE(DATE_TRUNC(DATE(o.p_creation_date), MONTH)) AS month,
-            SUM(o.order_total_purchase_eur) AS total_purchase,
-            COUNT(DISTINCT o.order_id) AS orders,
-            SUM(o.order_total_purchase_eur)/NULLIF(COUNT(DISTINCT o.order_id), 0) AS AOV
-        FROM \`fulfillment-dwh-production.curated_data_shared_glovo.order_descriptors__order_descriptors_v3\` o
-        LEFT JOIN \`fulfillment-dwh-production.curated_data_shared_glovo.exported__partner_segmentation_daily_partner_segmentation\` seg
-            ON seg.store_id = o.store_id AND seg.p_end_date IS NULL
+            CASE WHEN o.store_name = 'Pasibus' THEN 'Big Chain' ELSE map.team END AS team,
+            o.month,
+            SUM(o.total_purchase) AS total_purchase,
+            SUM(o.orders) AS orders
+        FROM orders_agg o
+        LEFT JOIN seg ON seg.store_id = o.store_id
         LEFT JOIN \`fulfillment-dwh-production.curated_data_shared_glovo.pl_mapping_table__mapping_pl_v2\` map
             ON map.mapping_email = seg.email
-        CROSS JOIN date_filter
-        WHERE o.order_final_status = 'DeliveredStatus'
-          AND o.order_vertical = 'Food'
-          AND o.order_country_code = 'PL'
-          AND DATE(o.p_creation_date) >= date_filter.min_date
         GROUP BY 1, 2, 3, 4
     ),
 
     gmv AS (
         SELECT
-            financial_order_metrics.store_name,
-            DATE(DATE_TRUNC(pnl_order_level.order_started_local_at, MONTH)) AS month,
-            COALESCE(SUM(pnl_order_level.dhegmv_eur), 0) AS dhegmv
-        FROM \`fulfillment-dwh-production.curated_data_shared_glovo.financial_reports_pnl__pnl_order_level\` AS pnl_order_level
-        CROSS JOIN date_filter
-        INNER JOIN \`fulfillment-dwh-production.curated_data_shared_glovo.financial_metrics__financial_order_metrics\` AS financial_order_metrics
-            ON pnl_order_level.order_id = financial_order_metrics.order_id
-            AND DATE(pnl_order_level.p_creation_date) = financial_order_metrics.p_creation_date
-        WHERE DATE(pnl_order_level.p_creation_date) >= date_filter.min_date
-          AND pnl_order_level.order_country_code = 'PL'
-          AND pnl_order_level.order_vertical = 'Food'
-          AND financial_order_metrics.order_final_status = 'DeliveredStatus'
+            f.store_name,
+            DATE(DATE_TRUNC(p.order_started_local_at, MONTH)) AS month,
+            COALESCE(SUM(p.dhegmv_eur), 0) AS dhegmv
+        FROM \`fulfillment-dwh-production.curated_data_shared_glovo.financial_reports_pnl__pnl_order_level\` p
+        INNER JOIN \`fulfillment-dwh-production.curated_data_shared_glovo.financial_metrics__financial_order_metrics\` f
+            ON p.order_id = f.order_id
+            AND DATE(p.p_creation_date) = f.p_creation_date
+        -- bufor dni, bo grupujemy po order_started_local_at
+        WHERE DATE(p.p_creation_date) >= DATE_SUB(DATE_SUB(DATE_TRUNC(CURRENT_DATE(), MONTH), INTERVAL 4 MONTH), INTERVAL 7 DAY)
+          AND DATE(p.p_creation_date) <  DATE_ADD(DATE_TRUNC(CURRENT_DATE(), MONTH), INTERVAL 1 DAY)
+          AND f.p_creation_date >= DATE_SUB(DATE_SUB(DATE_TRUNC(CURRENT_DATE(), MONTH), INTERVAL 4 MONTH), INTERVAL 7 DAY)
+          AND f.p_creation_date <  DATE_ADD(DATE_TRUNC(CURRENT_DATE(), MONTH), INTERVAL 1 DAY)
+          AND p.order_country_code = 'PL'
+          AND p.order_vertical = 'Food'
+          AND f.order_final_status = 'DeliveredStatus'
         GROUP BY 1, 2
     ),
 
     ads AS (
         SELECT
             store_name,
-            DATE(DATE_TRUNC(p_report_date, MONTH)) AS month,
-            COALESCE(SUM(partner_ads_sale_order_items.amount_eur), 0) AS revenue
-        FROM \`fulfillment-dwh-production.curated_data_shared_glovo.ads_revenue__partner_ads_sale_order_items\` AS partner_ads_sale_order_items
-        CROSS JOIN date_filter
-        WHERE DATE(p_report_date) >= date_filter.min_date
-          AND partner_ads_sale_order_items.action IN ('Credit Note', 'Invoice')
-          AND partner_ads_sale_order_items.country_code = 'PL'
-          AND (partner_ads_sale_order_items.store_vertical IS NULL OR partner_ads_sale_order_items.store_vertical = 'Food')
-          AND partner_ads_sale_order_items.opportunity_status = 'Closed Won'
+            DATE_TRUNC(DATE(p_report_date), MONTH) AS month,
+            COALESCE(SUM(amount_eur), 0) AS revenue
+        FROM \`fulfillment-dwh-production.curated_data_shared_glovo.ads_revenue__partner_ads_sale_order_items\`
+        WHERE DATE(p_report_date) >= DATE_SUB(DATE_TRUNC(CURRENT_DATE(), MONTH), INTERVAL 4 MONTH)
+          AND DATE(p_report_date) <  DATE_TRUNC(CURRENT_DATE(), MONTH)
+          AND action IN ('Credit Note', 'Invoice')
+          AND country_code = 'PL'
+          AND (store_vertical IS NULL OR store_vertical = 'Food')
+          AND opportunity_status = 'Closed Won'
         GROUP BY 1, 2
     ),
 
     ops AS (
         SELECT
             store_name,
-            DATE(DATE_TRUNC(TIMESTAMP(a.p_created_date), MONTH)) AS month,
-            COUNT(CASE WHEN a.is_cancelled_due_to_partner OR a.is_cancelled_store_closed_after_order_creation THEN 1 END) as sum_cancelled,
-            COUNT(DISTINCT a.order_id) as total_ops_orders
-        FROM \`fulfillment-dwh-production\`.\`curated_data_shared_glovo\`.\`vendor_northstar_metrics_order_level_join__order_level_northstar_metrics_join\` AS a
-        CROSS JOIN date_filter
-        WHERE a.country_code = 'PL'
-          AND DATE(a.p_created_date) >= date_filter.min_date
-          AND a.region IS NOT NULL
+            DATE_TRUNC(DATE(p_created_date), MONTH) AS month,
+            COUNTIF(is_cancelled_due_to_partner OR is_cancelled_store_closed_after_order_creation) AS sum_cancelled,
+            COUNT(DISTINCT order_id) AS total_ops_orders
+        FROM \`fulfillment-dwh-production.curated_data_shared_glovo.vendor_northstar_metrics_order_level_join__order_level_northstar_metrics_join\`
+        WHERE country_code = 'PL'
+          AND DATE(p_created_date) >= DATE_SUB(DATE_TRUNC(CURRENT_DATE(), MONTH), INTERVAL 4 MONTH)
+          AND DATE(p_created_date) <  DATE_TRUNC(CURRENT_DATE(), MONTH)
+          AND region IS NOT NULL
         GROUP BY 1, 2
     ),
 
     promki AS (
         SELECT
-            DATE(DATE_TRUNC(TIMESTAMP(p_creation_date), MONTH)) AS month,
             store_name,
-            COALESCE(SUM(promos_okr_tracker.total_promotool_discounts_partner_funded), 0) AS total_discounts_partner_funded
-        FROM \`fulfillment-dwh-production.curated_data_shared_glovo.promos_okr__promos_okr_tracker_v2\` AS promos_okr_tracker
-        CROSS JOIN date_filter
-        WHERE promos_okr_tracker.country_code = 'PL'
-          AND promos_okr_tracker.vertical = 'Food'
-          AND DATE(p_creation_date) >= date_filter.min_date
+            DATE_TRUNC(DATE(p_creation_date), MONTH) AS month,
+            COALESCE(SUM(total_promotool_discounts_partner_funded), 0) AS total_discounts_partner_funded
+        FROM \`fulfillment-dwh-production.curated_data_shared_glovo.promos_okr__promos_okr_tracker_v2\`
+        WHERE country_code = 'PL'
+          AND vertical = 'Food'
+          AND DATE(p_creation_date) >= DATE_SUB(DATE_TRUNC(CURRENT_DATE(), MONTH), INTERVAL 4 MONTH)
+          AND DATE(p_creation_date) <  DATE_TRUNC(CURRENT_DATE(), MONTH)
         GROUP BY 1, 2
     ),
 
     base_data AS (
         SELECT
             a.store_name,
-            m.normalized_store_name,
+            CASE
+                WHEN a.store_name IN ("McDonald's", 'McDonalds')                                THEN "McDonald's"
+                WHEN a.store_name = 'KFC'                                                       THEN 'KFC'
+                WHEN a.store_name IN ('Zahir Kebab', 'Zahid Kebab', 'Noor Kebab',
+                                      'Ryżowa Buła', 'Rollo Pizza Express')                     THEN 'Zahir Kebab'
+                WHEN a.store_name IN ('Pasibus', 'Pasibus Galeria Arkadia')                     THEN 'Pasibus'
+                WHEN a.store_name IN ('Pizza Hut', 'Zapiekarony od Pizza Hut')                  THEN 'Pizza Hut'
+                WHEN a.store_name LIKE 'Domino%Pizza%'                                          THEN "Domino's Pizza"
+                WHEN a.store_name LIKE '%Burger King%'                                          THEN 'Burger King'
+                WHEN a.store_name IN ('MAX Premium Burgers', 'Zielone Menu z MAX')              THEN 'MAX Premium Burgers'
+            END AS normalized_store_name,
             a.email,
             a.team,
             a.month,
             a.total_purchase,
             a.orders,
-            a.AOV,
+            a.total_purchase / NULLIF(a.orders, 0) AS AOV,
             b.dhegmv,
             c.revenue AS ads_revenue,
             e.sum_cancelled,
             e.total_ops_orders,
             p.total_discounts_partner_funded
         FROM orders a
-        LEFT JOIN store_name_mapping m ON a.store_name = m.store_name
         LEFT JOIN gmv b    ON a.store_name = b.store_name AND a.month = b.month
         LEFT JOIN ads c    ON a.store_name = c.store_name AND a.month = c.month
         LEFT JOIN ops e    ON a.store_name = e.store_name AND a.month = e.month
@@ -164,8 +161,7 @@ function runQuery_BC() {
     ),
 
     combined_results AS (
-
-        -- SEKCJA 1: 8 kluczowych partnerów (NOWA logika)
+        -- SEKCJA 1: 8 kluczowych partnerów
         SELECT
             normalized_store_name AS store_name,
             'aggregated@glovo.com' AS email,
@@ -184,75 +180,45 @@ function runQuery_BC() {
 
         UNION ALL
 
-        -- SEKCJA 2: Pozostałe story (STARA logika)
+        -- SEKCJA 2: Pozostałe Big Chain
         SELECT
-            store_name,
-            email,
-            team,
-            month,
-            total_purchase,
-            orders,
-            AOV,
-            dhegmv,
-            ads_revenue,
+            store_name, email, team, month,
+            total_purchase, orders, AOV, dhegmv, ads_revenue,
             COALESCE(sum_cancelled / NULLIF(total_ops_orders, 0), 0) AS cdtp,
             total_discounts_partner_funded
         FROM base_data
-        WHERE team = 'Big Chain'
-          AND normalized_store_name IS NULL
+        WHERE team = 'Big Chain' AND normalized_store_name IS NULL
 
         UNION ALL
 
-        -- SEKCJA 3: TOTAL BIG CHAINS (bez duplikatów)
+        -- SEKCJA 3: TOTAL BIG CHAINS
         SELECT
-            'TOTAL BIG CHAINS' AS store_name,
-            'aggregated@glovo.com' AS email,
-            'Big Chain' AS team,
-            month,
-            SUM(total_purchase) AS total_purchase,
-            SUM(orders) AS orders,
-            SUM(total_purchase) / NULLIF(SUM(orders), 0) AS AOV,
-            SUM(dhegmv) AS dhegmv,
-            SUM(ads_revenue) AS ads_revenue,
-            COALESCE(SUM(sum_cancelled) / NULLIF(SUM(total_ops_orders), 0), 0) AS cdtp,
-            SUM(total_discounts_partner_funded) AS total_discounts_partner_funded
+            'TOTAL BIG CHAINS', 'aggregated@glovo.com', 'Big Chain', month,
+            SUM(total_purchase), SUM(orders),
+            SUM(total_purchase) / NULLIF(SUM(orders), 0),
+            SUM(dhegmv), SUM(ads_revenue),
+            COALESCE(SUM(sum_cancelled) / NULLIF(SUM(total_ops_orders), 0), 0),
+            SUM(total_discounts_partner_funded)
         FROM base_data
-        WHERE normalized_store_name IS NOT NULL
-           OR (team = 'Big Chain' AND normalized_store_name IS NULL)
+        WHERE normalized_store_name IS NOT NULL OR team = 'Big Chain'
         GROUP BY month
 
         UNION ALL
 
-        -- SEKCJA 4: TOTAL PL (wszystkie story Food w PL)
+        -- SEKCJA 4: TOTAL PL
         SELECT
-            'TOTAL PL' AS store_name,
-            'aggregated@glovo.com' AS email,
-            'PL' AS team,
-            month,
-            SUM(total_purchase) AS total_purchase,
-            SUM(orders) AS orders,
-            SUM(total_purchase) / NULLIF(SUM(orders), 0) AS AOV,
-            SUM(dhegmv) AS dhegmv,
-            SUM(ads_revenue) AS ads_revenue,
-            COALESCE(SUM(sum_cancelled) / NULLIF(SUM(total_ops_orders), 0), 0) AS cdtp,
-            SUM(total_discounts_partner_funded) AS total_discounts_partner_funded
+            'TOTAL PL', 'aggregated@glovo.com', 'PL', month,
+            SUM(total_purchase), SUM(orders),
+            SUM(total_purchase) / NULLIF(SUM(orders), 0),
+            SUM(dhegmv), SUM(ads_revenue),
+            COALESCE(SUM(sum_cancelled) / NULLIF(SUM(total_ops_orders), 0), 0),
+            SUM(total_discounts_partner_funded)
         FROM base_data
         GROUP BY month
-    ),
-
-    final_ranking AS (
-        SELECT
-            *,
-            DENSE_RANK() OVER (ORDER BY month DESC) AS month_rank
-        FROM combined_results
-        CROSS JOIN date_filter
-        WHERE month < date_filter.current_month_start
     )
 
-    SELECT
-        * EXCEPT(month_rank, min_date, current_month_start)
-    FROM final_ranking
-    WHERE month_rank <= 4
+    SELECT *
+    FROM combined_results
     ORDER BY month DESC, store_name;
   `;
 
@@ -721,30 +687,25 @@ function runQuery_BC_YoY() {
 }
 
 // ============================================================================
-// 4. ZAKŁADKA: Regions monthly
+// 4. ZAKŁADKA: Regions monthly (OPTIMIZED)
 // ============================================================================
 function runQuery_Regions_monthly() {
   const queryRegionsMonthly = `
-    WITH date_filter AS (
-        SELECT
-            DATE_SUB(CURRENT_DATE(), INTERVAL 14 MONTH) AS min_date,
-            DATE(DATE_TRUNC(CURRENT_DATE(), MONTH)) AS current_month_start
-    ),
+    -- ============================================================================
+    -- REGIONS MONTHLY (OPTIMIZED)
+    -- Zakres: 3 ostatnie pełne miesiące, jeden skan order_descriptors
+    -- ============================================================================
 
-    target_stores AS (
-        SELECT DISTINCT
+    WITH city_stores AS (
+        -- wszystkie sklepy w miastach + flaga czy należą do regionów (target)
+        SELECT
             seg.store_id,
             CASE
                 WHEN seg.city_code IN ('BZG', 'KTW', 'QLU', 'QYY', 'RZE', 'SZY', 'SZZ') THEN 'Tier 3'
                 WHEN seg.city_code IN ('OPL', 'TUN') THEN 'Tier 4'
                 ELSE seg.city_code
-            END AS city_code
-        FROM \`fulfillment-dwh-production.curated_data_shared_glovo.exported__partner_segmentation_daily_partner_segmentation\` seg
-        LEFT JOIN \`fulfillment-dwh-production.curated_data_shared_glovo.pl_mapping_table__mapping_pl_v2\` map
-            ON seg.email = map.mapping_email
-        WHERE seg.p_end_date IS NULL
-            AND seg.city_code IN ('WAW', 'WRO', 'KRA', 'POZ', 'LOD', 'GDN', 'BZG', 'KTW', 'QLU', 'QYY', 'RZE', 'SZY', 'SZZ', 'OPL', 'TUN')
-            AND (
+            END AS city_code,
+            LOGICAL_OR(
                 map.team IN ('Center', 'East', 'North', 'South East', 'South West', 'West', 'South')
                 OR seg.email IN (
                     'karolina.bien@glovoapp.com', 'katarzyna.strzalkowska@glovoapp.com', 'michal.nawrocki@glovoapp.com',
@@ -756,141 +717,124 @@ function runQuery_Regions_monthly() {
                     'olga.kaniowska@glovoapp.com', 'robert.tarnowski@glovoapp.com', 'jakub.olszowka@glovoapp.com',
                     'blazej.pietrzak@glovoapp.com', 'lukasz.makolus@glovoapp.com'
                 )
-            )
+            ) AS is_target
+        FROM \`fulfillment-dwh-production.curated_data_shared_glovo.exported__partner_segmentation_daily_partner_segmentation\` seg
+        LEFT JOIN \`fulfillment-dwh-production.curated_data_shared_glovo.pl_mapping_table__mapping_pl_v2\` map
+            ON seg.email = map.mapping_email
+        WHERE seg.p_end_date IS NULL
+          AND seg.city_code IN ('WAW', 'WRO', 'KRA', 'POZ', 'LOD', 'GDN', 'BZG', 'KTW', 'QLU', 'QYY', 'RZE', 'SZY', 'SZZ', 'OPL', 'TUN')
+        GROUP BY 1, 2
+    ),
+
+    target_stores AS (
+        SELECT store_id, city_code FROM city_stores WHERE is_target
     ),
 
     orders AS (
+        -- jeden skan: zamówienia regionów (ma_orders) + wszystkie zamówienia miasta
         SELECT
-            ts.city_code,
-            DATE(DATE_TRUNC(o.order_activated_local_at, MONTH)) AS month,
-            SUM(o.order_total_purchase_eur) AS total_purchase,
-            COUNT(DISTINCT o.order_id) AS orders,
-            SUM(o.order_total_purchase_eur)/NULLIF(COUNT(DISTINCT o.order_id), 0) AS AOV
-        FROM \`fulfillment-dwh-production.curated_data_shared_glovo.order_descriptors__order_descriptors_v3\` o
-        INNER JOIN target_stores ts ON CAST(o.store_id AS STRING) = CAST(ts.store_id AS STRING)
-        CROSS JOIN date_filter
-        WHERE o.order_final_status = 'DeliveredStatus' AND o.order_vertical = 'Food' AND o.order_country_code = 'PL'
-          AND DATE(o.order_activated_local_at) >= date_filter.min_date
-        GROUP BY 1, 2
-    ),
-
-    total_city_orders AS (
-        SELECT
-            CASE
-                WHEN seg.city_code IN ('BZG', 'KTW', 'QLU', 'QYY', 'RZE', 'SZY', 'SZZ') THEN 'Tier 3'
-                WHEN seg.city_code IN ('OPL', 'TUN') THEN 'Tier 4'
-                ELSE seg.city_code
-            END AS city_code,
-            DATE(DATE_TRUNC(o.order_activated_local_at, MONTH)) AS month,
+            cs.city_code,
+            DATE_TRUNC(DATE(o.order_activated_local_at), MONTH) AS month,
+            SUM(IF(cs.is_target, o.order_total_purchase_eur, NULL)) AS total_purchase,
+            COUNT(DISTINCT IF(cs.is_target, o.order_id, NULL)) AS ma_orders,
             COUNT(DISTINCT o.order_id) AS total_city_orders_count
         FROM \`fulfillment-dwh-production.curated_data_shared_glovo.order_descriptors__order_descriptors_v3\` o
-        INNER JOIN \`fulfillment-dwh-production.curated_data_shared_glovo.exported__partner_segmentation_daily_partner_segmentation\` seg
-            ON CAST(seg.store_id AS STRING) = CAST(o.store_id AS STRING) AND seg.p_end_date IS NULL
-        CROSS JOIN date_filter
-        WHERE o.order_final_status = 'DeliveredStatus' AND o.order_vertical = 'Food' AND o.order_country_code = 'PL'
-          AND DATE(o.order_activated_local_at) >= date_filter.min_date
-          AND seg.city_code IN ('WAW', 'WRO', 'KRA', 'POZ', 'LOD', 'GDN', 'BZG', 'KTW', 'QLU', 'QYY', 'RZE', 'SZY', 'SZZ', 'OPL', 'TUN')
+        INNER JOIN city_stores cs ON cs.store_id = o.store_id
+        WHERE o.order_final_status = 'DeliveredStatus'
+          AND o.order_vertical = 'Food'
+          AND o.order_country_code = 'PL'
+          -- filtr na partycji (z buforem na zamówienia planowane)
+          AND DATE(o.p_creation_date) >= DATE_SUB(DATE_SUB(DATE_TRUNC(CURRENT_DATE(), MONTH), INTERVAL 3 MONTH), INTERVAL 7 DAY)
+          AND DATE(o.p_creation_date) <  DATE_ADD(DATE_TRUNC(CURRENT_DATE(), MONTH), INTERVAL 1 DAY)
+          -- dokładny filtr jak w oryginale
+          AND DATE(o.order_activated_local_at) >= DATE_SUB(DATE_TRUNC(CURRENT_DATE(), MONTH), INTERVAL 3 MONTH)
+          AND DATE(o.order_activated_local_at) <  DATE_TRUNC(CURRENT_DATE(), MONTH)
         GROUP BY 1, 2
+        HAVING COUNT(DISTINCT IF(cs.is_target, o.order_id, NULL)) > 0
     ),
 
     gmv AS (
         SELECT
             ts.city_code,
-            DATE(DATE_TRUNC(pnl_order_level.order_started_local_at, MONTH)) AS month,
-            COALESCE(SUM(pnl_order_level.dhegmv_eur), 0) AS dhegmv
-        FROM \`fulfillment-dwh-production.curated_data_shared_glovo.financial_reports_pnl__pnl_order_level\` AS pnl_order_level
-        CROSS JOIN date_filter
-        INNER JOIN \`fulfillment-dwh-production.curated_data_shared_glovo.financial_metrics__financial_order_metrics\` AS financial_order_metrics
-            ON pnl_order_level.order_id = financial_order_metrics.order_id
-            AND DATE(pnl_order_level.p_creation_date) = financial_order_metrics.p_creation_date
-        INNER JOIN target_stores ts ON CAST(financial_order_metrics.store_id AS STRING) = CAST(ts.store_id AS STRING)
-        WHERE DATE(pnl_order_level.p_creation_date) >= date_filter.min_date AND pnl_order_level.order_country_code = 'PL' AND pnl_order_level.order_vertical = 'Food' AND financial_order_metrics.order_final_status = 'DeliveredStatus'
+            DATE(DATE_TRUNC(p.order_started_local_at, MONTH)) AS month,
+            COALESCE(SUM(p.dhegmv_eur), 0) AS dhegmv
+        FROM \`fulfillment-dwh-production.curated_data_shared_glovo.financial_reports_pnl__pnl_order_level\` p
+        INNER JOIN \`fulfillment-dwh-production.curated_data_shared_glovo.financial_metrics__financial_order_metrics\` f
+            ON p.order_id = f.order_id
+            AND DATE(p.p_creation_date) = f.p_creation_date
+        INNER JOIN target_stores ts ON CAST(f.store_id AS STRING) = CAST(ts.store_id AS STRING)
+        WHERE DATE(p.p_creation_date) >= DATE_SUB(DATE_SUB(DATE_TRUNC(CURRENT_DATE(), MONTH), INTERVAL 3 MONTH), INTERVAL 7 DAY)
+          AND DATE(p.p_creation_date) <  DATE_ADD(DATE_TRUNC(CURRENT_DATE(), MONTH), INTERVAL 1 DAY)
+          AND f.p_creation_date >= DATE_SUB(DATE_SUB(DATE_TRUNC(CURRENT_DATE(), MONTH), INTERVAL 3 MONTH), INTERVAL 7 DAY)
+          AND f.p_creation_date <  DATE_ADD(DATE_TRUNC(CURRENT_DATE(), MONTH), INTERVAL 1 DAY)
+          AND p.order_country_code = 'PL'
+          AND p.order_vertical = 'Food'
+          AND f.order_final_status = 'DeliveredStatus'
         GROUP BY 1, 2
     ),
 
     ads AS (
         SELECT
             ts.city_code,
-            DATE(DATE_TRUNC(p_report_date, MONTH)) AS month,
-            COALESCE(SUM(partner_ads_sale_order_items.amount_eur), 0) AS revenue
-        FROM \`fulfillment-dwh-production.curated_data_shared_glovo.ads_revenue__partner_ads_sale_order_items\` AS partner_ads_sale_order_items
-        CROSS JOIN date_filter
-        INNER JOIN target_stores ts ON CAST(partner_ads_sale_order_items.store_id AS STRING) = CAST(ts.store_id AS STRING)
-        WHERE DATE(p_report_date) >= date_filter.min_date AND partner_ads_sale_order_items.action IN ('Credit Note', 'Invoice') AND partner_ads_sale_order_items.country_code = 'PL'
-          AND (partner_ads_sale_order_items.store_vertical IS NULL OR partner_ads_sale_order_items.store_vertical = 'Food') AND partner_ads_sale_order_items.opportunity_status = 'Closed Won'
+            DATE_TRUNC(DATE(a.p_report_date), MONTH) AS month,
+            COALESCE(SUM(a.amount_eur), 0) AS revenue
+        FROM \`fulfillment-dwh-production.curated_data_shared_glovo.ads_revenue__partner_ads_sale_order_items\` a
+        INNER JOIN target_stores ts ON CAST(a.store_id AS STRING) = CAST(ts.store_id AS STRING)
+        WHERE DATE(a.p_report_date) >= DATE_SUB(DATE_TRUNC(CURRENT_DATE(), MONTH), INTERVAL 3 MONTH)
+          AND DATE(a.p_report_date) <  DATE_TRUNC(CURRENT_DATE(), MONTH)
+          AND a.action IN ('Credit Note', 'Invoice')
+          AND a.country_code = 'PL'
+          AND (a.store_vertical IS NULL OR a.store_vertical = 'Food')
+          AND a.opportunity_status = 'Closed Won'
         GROUP BY 1, 2
     ),
 
     ops AS (
         SELECT
             ts.city_code,
-            DATE(DATE_TRUNC(TIMESTAMP(a.p_created_date), MONTH)) AS month,
-            COUNT(CASE WHEN a.is_cancelled_due_to_partner OR a.is_cancelled_store_closed_after_order_creation THEN 1 END) as sum_cancelled,
-            COUNT(DISTINCT a.order_id) as total_ops_orders
-        FROM \`fulfillment-dwh-production\`.\`curated_data_shared_glovo\`.\`vendor_northstar_metrics_order_level_join__order_level_northstar_metrics_join\` AS a
-        CROSS JOIN date_filter
+            DATE_TRUNC(DATE(a.p_created_date), MONTH) AS month,
+            COUNTIF(a.is_cancelled_due_to_partner OR a.is_cancelled_store_closed_after_order_creation) AS sum_cancelled,
+            COUNT(DISTINCT a.order_id) AS total_ops_orders
+        FROM \`fulfillment-dwh-production.curated_data_shared_glovo.vendor_northstar_metrics_order_level_join__order_level_northstar_metrics_join\` a
         INNER JOIN target_stores ts ON CAST(a.store_id AS STRING) = CAST(ts.store_id AS STRING)
         WHERE a.country_code = 'PL'
-        AND DATE(a.p_created_date) >= date_filter.min_date
-        AND a.region IS NOT NULL
+          AND DATE(a.p_created_date) >= DATE_SUB(DATE_TRUNC(CURRENT_DATE(), MONTH), INTERVAL 3 MONTH)
+          AND DATE(a.p_created_date) <  DATE_TRUNC(CURRENT_DATE(), MONTH)
+          AND a.region IS NOT NULL
         GROUP BY 1, 2
     ),
 
     promki AS (
         SELECT
-            DATE(DATE_TRUNC(TIMESTAMP(p_creation_date), MONTH)) AS month,
             ts.city_code,
-            COALESCE(SUM(promos_okr_tracker.total_promotool_discounts_partner_funded ), 0) AS total_discounts_partner_funded
-        FROM \`fulfillment-dwh-production.curated_data_shared_glovo.promos_okr__promos_okr_tracker_v2\` AS promos_okr_tracker
-        CROSS JOIN date_filter
-        INNER JOIN target_stores ts ON CAST(promos_okr_tracker.store_id AS STRING) = CAST(ts.store_id AS STRING)
-        WHERE promos_okr_tracker.country_code = 'PL' AND promos_okr_tracker.vertical = 'Food' and  DATE(p_creation_date) >= date_filter.min_date
+            DATE_TRUNC(DATE(pr.p_creation_date), MONTH) AS month,
+            COALESCE(SUM(pr.total_promotool_discounts_partner_funded), 0) AS total_discounts_partner_funded
+        FROM \`fulfillment-dwh-production.curated_data_shared_glovo.promos_okr__promos_okr_tracker_v2\` pr
+        INNER JOIN target_stores ts ON CAST(pr.store_id AS STRING) = CAST(ts.store_id AS STRING)
+        WHERE pr.country_code = 'PL'
+          AND pr.vertical = 'Food'
+          AND DATE(pr.p_creation_date) >= DATE_SUB(DATE_TRUNC(CURRENT_DATE(), MONTH), INTERVAL 3 MONTH)
+          AND DATE(pr.p_creation_date) <  DATE_TRUNC(CURRENT_DATE(), MONTH)
         GROUP BY 1, 2
-    ),
-
-    base_data AS (
-        SELECT
-            a.city_code,
-            a.month,
-            a.total_purchase,
-            a.orders AS ma_orders,
-            tco.total_city_orders_count,
-            a.AOV,
-            b.dhegmv,
-            c.revenue AS ads_revenue,
-            COALESCE(e.sum_cancelled / NULLIF(e.total_ops_orders, 0), 0) as cdtp,
-            p.total_discounts_partner_funded
-        FROM orders a
-        LEFT JOIN total_city_orders tco ON a.city_code = tco.city_code AND a.month = tco.month
-        LEFT JOIN gmv b ON a.city_code = b.city_code AND a.month = b.month
-        LEFT JOIN ads c ON a.city_code = c.city_code AND a.month = c.month
-        LEFT JOIN ops e ON a.city_code = e.city_code AND a.month = e.month
-        LEFT JOIN promki p ON a.city_code = p.city_code AND a.month = p.month
-    ),
-
-    final_ranking AS (
-        SELECT
-            *,
-            DENSE_RANK() OVER (ORDER BY month DESC) AS month_rank
-        FROM base_data
-        CROSS JOIN date_filter
-        WHERE month < date_filter.current_month_start
     )
 
     SELECT
-        city_code,
-        month,
-        total_purchase,
-        ma_orders,
-        total_city_orders_count,
-        AOV,
-        dhegmv,
-        ads_revenue,
-        cdtp,
-        total_discounts_partner_funded
-    FROM final_ranking
-    WHERE month_rank <= 3
-    ORDER BY month DESC, city_code;
+        a.city_code,
+        a.month,
+        a.total_purchase,
+        a.ma_orders,
+        a.total_city_orders_count,
+        a.total_purchase / NULLIF(a.ma_orders, 0) AS AOV,
+        b.dhegmv,
+        c.revenue AS ads_revenue,
+        COALESCE(e.sum_cancelled / NULLIF(e.total_ops_orders, 0), 0) AS cdtp,
+        p.total_discounts_partner_funded
+    FROM orders a
+    LEFT JOIN gmv b    ON a.city_code = b.city_code AND a.month = b.month
+    LEFT JOIN ads c    ON a.city_code = c.city_code AND a.month = c.month
+    LEFT JOIN ops e    ON a.city_code = e.city_code AND a.month = e.month
+    LEFT JOIN promki p ON a.city_code = p.city_code AND a.month = p.month
+    ORDER BY a.month DESC, a.city_code;
   `;
 
   Logger.log('Starting Query for sheet: Regions monthly...');
@@ -899,117 +843,88 @@ function runQuery_Regions_monthly() {
 }
 
 // ============================================================================
-// 5. ZAKŁADKA: BC YTD YoY
+// 5. ZAKŁADKA: BC YTD YoY (OPTIMIZED)
 // ============================================================================
 function runQuery_BC_YTD_YoY() {
   const queryBCYTDYoY = `
     -- ============================================================================
-    -- BC WBR - YTD YoY QUERY (HYBRID LOGIC + v3 + p_creation_date)
+    -- BC WBR - YTD YoY QUERY (OPTIMIZED)
+    -- Zakres: od początku poprzedniego roku ISO do końca ostatniego pełnego tygodnia
     -- ============================================================================
 
-    WITH date_bounds AS (
+    WITH orders_agg AS (
         SELECT
-            EXTRACT(ISOWEEK FROM CURRENT_DATE()) - 1 AS last_completed_iso_week,
-            EXTRACT(YEAR FROM CURRENT_DATE()) AS current_year,
-            EXTRACT(YEAR FROM CURRENT_DATE()) - 1 AS previous_year,
-            DATE(EXTRACT(YEAR FROM CURRENT_DATE()) - 1, 1, 1) AS min_date
-    ),
-
-    store_name_mapping AS (
-        SELECT
-            store_name,
-            CASE
-                WHEN store_name IN ("McDonald's", 'McDonalds')                                  THEN "McDonald's"
-                WHEN store_name = 'KFC'                                                         THEN 'KFC'
-                WHEN store_name IN ('Zahir Kebab', 'Zahid Kebab', 'Noor Kebab',
-                                    'Ryżowa Buła', 'Rollo Pizza Express')                         THEN 'Zahir Kebab'
-                WHEN store_name IN ('Pasibus', 'Pasibus Galeria Arkadia')                         THEN 'Pasibus'
-                WHEN store_name IN ('Pizza Hut', 'Zapiekarony od Pizza Hut')                      THEN 'Pizza Hut'
-                WHEN store_name LIKE 'Domino%Pizza%'                                              THEN "Domino's Pizza"
-                WHEN store_name LIKE '%Burger King%'                                              THEN 'Burger King'
-                WHEN store_name IN ('MAX Premium Burgers', 'Zielone Menu z MAX')                  THEN 'MAX Premium Burgers'
-                ELSE NULL
-            END AS normalized_store_name
-        FROM (
-            SELECT DISTINCT store_name
-            FROM \`fulfillment-dwh-production.curated_data_shared_glovo.order_descriptors__order_descriptors_v3\`
-            WHERE order_country_code = 'PL' AND order_vertical = 'Food'
-              AND DATE(p_creation_date) >= DATE(EXTRACT(YEAR FROM CURRENT_DATE()) - 1, 1, 1)
-        )
-    ),
-
-    orders_raw AS (
-        SELECT
+            o.store_id,
             o.store_name,
-            seg.email,
-            CASE
-                WHEN o.store_name = 'Pasibus' THEN 'Big Chain'
-                ELSE map.team
-            END AS team,
             EXTRACT(ISOYEAR FROM DATE(o.p_creation_date)) AS iso_year,
-            EXTRACT(ISOWEEK FROM DATE(o.p_creation_date)) AS iso_week,
-            o.order_total_purchase_eur,
-            o.order_id
+            SUM(o.order_total_purchase_eur) AS total_purchase,
+            COUNT(DISTINCT o.order_id) AS orders
         FROM \`fulfillment-dwh-production.curated_data_shared_glovo.order_descriptors__order_descriptors_v3\` o
-        LEFT JOIN \`fulfillment-dwh-production.curated_data_shared_glovo.exported__partner_segmentation_daily_partner_segmentation\` seg
-            ON seg.store_id = o.store_id AND seg.p_end_date IS NULL
-        LEFT JOIN \`fulfillment-dwh-production.curated_data_shared_glovo.pl_mapping_table__mapping_pl_v2\` map
-            ON map.mapping_email = seg.email
-        CROSS JOIN date_bounds
         WHERE o.order_final_status = 'DeliveredStatus'
           AND o.order_vertical = 'Food'
           AND o.order_country_code = 'PL'
-          AND DATE(o.p_creation_date) >= date_bounds.min_date
+          AND DATE(o.p_creation_date) >= DATE_TRUNC(DATE_SUB(DATE_TRUNC(CURRENT_DATE(), ISOYEAR), INTERVAL 1 DAY), ISOYEAR)
+          AND DATE(o.p_creation_date) <  DATE_TRUNC(CURRENT_DATE(), ISOWEEK)
+          AND EXTRACT(ISOWEEK FROM DATE(o.p_creation_date)) <= EXTRACT(ISOWEEK FROM CURRENT_DATE()) - 1
+        GROUP BY 1, 2, 3
+    ),
+
+    seg AS (
+        SELECT store_id, ANY_VALUE(email) AS email
+        FROM \`fulfillment-dwh-production.curated_data_shared_glovo.exported__partner_segmentation_daily_partner_segmentation\`
+        WHERE p_end_date IS NULL
+        GROUP BY 1
     ),
 
     orders_ytd AS (
         SELECT
             o.store_name,
-            ANY_VALUE(o.email) AS email,
-            ANY_VALUE(o.team) AS team,
+            ANY_VALUE(seg.email) AS email,
+            ANY_VALUE(CASE WHEN o.store_name = 'Pasibus' THEN 'Big Chain' ELSE map.team END) AS team,
             o.iso_year,
-            SUM(o.order_total_purchase_eur) AS total_purchase,
-            COUNT(DISTINCT o.order_id) AS orders
-        FROM orders_raw o
-        CROSS JOIN date_bounds db
-        WHERE o.iso_week <= db.last_completed_iso_week
-          AND o.iso_year IN (db.current_year, db.previous_year)
+            SUM(o.total_purchase) AS total_purchase,
+            SUM(o.orders) AS orders
+        FROM orders_agg o
+        LEFT JOIN seg ON seg.store_id = o.store_id
+        LEFT JOIN \`fulfillment-dwh-production.curated_data_shared_glovo.pl_mapping_table__mapping_pl_v2\` map
+            ON map.mapping_email = seg.email
         GROUP BY o.store_name, o.iso_year
     ),
 
     gmv_ytd AS (
         SELECT
-            financial_order_metrics.store_name,
-            EXTRACT(ISOYEAR FROM pnl_order_level.order_started_local_at) AS iso_year,
-            COALESCE(SUM(pnl_order_level.dhegmv_eur), 0) AS dhegmv
-        FROM \`fulfillment-dwh-production.curated_data_shared_glovo.financial_reports_pnl__pnl_order_level\` AS pnl_order_level
-        CROSS JOIN date_bounds db
-        INNER JOIN \`fulfillment-dwh-production.curated_data_shared_glovo.financial_metrics__financial_order_metrics\` AS financial_order_metrics
-            ON pnl_order_level.order_id = financial_order_metrics.order_id
-            AND DATE(pnl_order_level.p_creation_date) = financial_order_metrics.p_creation_date
-        WHERE DATE(pnl_order_level.p_creation_date) >= db.min_date
-          AND pnl_order_level.order_country_code = 'PL'
-          AND pnl_order_level.order_vertical = 'Food'
-          AND financial_order_metrics.order_final_status = 'DeliveredStatus'
-          AND EXTRACT(ISOWEEK FROM pnl_order_level.order_started_local_at) <= db.last_completed_iso_week
-          AND EXTRACT(ISOYEAR FROM pnl_order_level.order_started_local_at) IN (db.current_year, db.previous_year)
+            f.store_name,
+            EXTRACT(ISOYEAR FROM p.order_started_local_at) AS iso_year,
+            COALESCE(SUM(p.dhegmv_eur), 0) AS dhegmv
+        FROM \`fulfillment-dwh-production.curated_data_shared_glovo.financial_reports_pnl__pnl_order_level\` p
+        INNER JOIN \`fulfillment-dwh-production.curated_data_shared_glovo.financial_metrics__financial_order_metrics\` f
+            ON p.order_id = f.order_id
+            AND DATE(p.p_creation_date) = f.p_creation_date
+        WHERE DATE(p.p_creation_date) >= DATE_SUB(DATE_TRUNC(DATE_SUB(DATE_TRUNC(CURRENT_DATE(), ISOYEAR), INTERVAL 1 DAY), ISOYEAR), INTERVAL 7 DAY)
+          AND DATE(p.p_creation_date) <  DATE_ADD(DATE_TRUNC(CURRENT_DATE(), ISOWEEK), INTERVAL 1 DAY)
+          AND f.p_creation_date >= DATE_SUB(DATE_TRUNC(DATE_SUB(DATE_TRUNC(CURRENT_DATE(), ISOYEAR), INTERVAL 1 DAY), ISOYEAR), INTERVAL 7 DAY)
+          AND f.p_creation_date <  DATE_ADD(DATE_TRUNC(CURRENT_DATE(), ISOWEEK), INTERVAL 1 DAY)
+          AND p.order_country_code = 'PL'
+          AND p.order_vertical = 'Food'
+          AND f.order_final_status = 'DeliveredStatus'
+          AND EXTRACT(ISOWEEK FROM p.order_started_local_at) <= EXTRACT(ISOWEEK FROM CURRENT_DATE()) - 1
+          AND EXTRACT(ISOYEAR FROM p.order_started_local_at) IN (EXTRACT(ISOYEAR FROM CURRENT_DATE()), EXTRACT(ISOYEAR FROM CURRENT_DATE()) - 1)
         GROUP BY 1, 2
     ),
 
     ads_ytd AS (
         SELECT
             store_name,
-            EXTRACT(ISOYEAR FROM p_report_date) AS iso_year,
+            EXTRACT(ISOYEAR FROM DATE(p_report_date)) AS iso_year,
             COALESCE(SUM(amount_eur), 0) AS revenue
         FROM \`fulfillment-dwh-production.curated_data_shared_glovo.ads_revenue__partner_ads_sale_order_items\`
-        CROSS JOIN date_bounds db
-        WHERE DATE(p_report_date) >= db.min_date
+        WHERE DATE(p_report_date) >= DATE_TRUNC(DATE_SUB(DATE_TRUNC(CURRENT_DATE(), ISOYEAR), INTERVAL 1 DAY), ISOYEAR)
+          AND DATE(p_report_date) <  DATE_TRUNC(CURRENT_DATE(), ISOWEEK)
+          AND EXTRACT(ISOWEEK FROM DATE(p_report_date)) <= EXTRACT(ISOWEEK FROM CURRENT_DATE()) - 1
           AND action IN ('Credit Note', 'Invoice')
           AND country_code = 'PL'
           AND (store_vertical IS NULL OR store_vertical = 'Food')
           AND opportunity_status = 'Closed Won'
-          AND EXTRACT(ISOWEEK FROM p_report_date) <= db.last_completed_iso_week
-          AND EXTRACT(ISOYEAR FROM p_report_date) IN (db.current_year, db.previous_year)
         GROUP BY 1, 2
     ),
 
@@ -1017,37 +932,45 @@ function runQuery_BC_YTD_YoY() {
         SELECT
             store_name,
             EXTRACT(ISOYEAR FROM DATE(p_created_date)) AS iso_year,
-            COUNT(CASE WHEN is_cancelled_due_to_partner OR is_cancelled_store_closed_after_order_creation THEN 1 END) AS sum_cancelled,
+            COUNTIF(is_cancelled_due_to_partner OR is_cancelled_store_closed_after_order_creation) AS sum_cancelled,
             COUNT(DISTINCT order_id) AS total_ops_orders
-        FROM \`fulfillment-dwh-production\`.\`curated_data_shared_glovo\`.\`vendor_northstar_metrics_order_level_join__order_level_northstar_metrics_join\` AS a
-        CROSS JOIN date_bounds db
-        WHERE a.country_code = 'PL'
-          AND DATE(a.p_created_date) >= db.min_date
-          AND a.region IS NOT NULL
-          AND EXTRACT(ISOWEEK FROM DATE(a.p_created_date)) <= db.last_completed_iso_week
-          AND EXTRACT(ISOYEAR FROM DATE(a.p_created_date)) IN (db.current_year, db.previous_year)
+        FROM \`fulfillment-dwh-production.curated_data_shared_glovo.vendor_northstar_metrics_order_level_join__order_level_northstar_metrics_join\`
+        WHERE country_code = 'PL'
+          AND region IS NOT NULL
+          AND DATE(p_created_date) >= DATE_TRUNC(DATE_SUB(DATE_TRUNC(CURRENT_DATE(), ISOYEAR), INTERVAL 1 DAY), ISOYEAR)
+          AND DATE(p_created_date) <  DATE_TRUNC(CURRENT_DATE(), ISOWEEK)
+          AND EXTRACT(ISOWEEK FROM DATE(p_created_date)) <= EXTRACT(ISOWEEK FROM CURRENT_DATE()) - 1
         GROUP BY 1, 2
     ),
 
     promki_ytd AS (
         SELECT
             store_name,
-            EXTRACT(ISOYEAR FROM p_creation_date) AS iso_year,
+            EXTRACT(ISOYEAR FROM DATE(p_creation_date)) AS iso_year,
             COALESCE(SUM(total_promotool_discounts_partner_funded), 0) AS total_discounts_partner_funded
         FROM \`fulfillment-dwh-production.curated_data_shared_glovo.promos_okr__promos_okr_tracker_v2\`
-        CROSS JOIN date_bounds db
         WHERE country_code = 'PL'
           AND vertical = 'Food'
-          AND DATE(p_creation_date) >= db.min_date
-          AND EXTRACT(ISOWEEK FROM p_creation_date) <= db.last_completed_iso_week
-          AND EXTRACT(ISOYEAR FROM p_creation_date) IN (db.current_year, db.previous_year)
+          AND DATE(p_creation_date) >= DATE_TRUNC(DATE_SUB(DATE_TRUNC(CURRENT_DATE(), ISOYEAR), INTERVAL 1 DAY), ISOYEAR)
+          AND DATE(p_creation_date) <  DATE_TRUNC(CURRENT_DATE(), ISOWEEK)
+          AND EXTRACT(ISOWEEK FROM DATE(p_creation_date)) <= EXTRACT(ISOWEEK FROM CURRENT_DATE()) - 1
         GROUP BY 1, 2
     ),
 
     base_data AS (
         SELECT
             a.store_name,
-            m.normalized_store_name,
+            CASE
+                WHEN a.store_name IN ("McDonald's", 'McDonalds')                                THEN "McDonald's"
+                WHEN a.store_name = 'KFC'                                                       THEN 'KFC'
+                WHEN a.store_name IN ('Zahir Kebab', 'Zahid Kebab', 'Noor Kebab',
+                                      'Ryżowa Buła', 'Rollo Pizza Express')                     THEN 'Zahir Kebab'
+                WHEN a.store_name IN ('Pasibus', 'Pasibus Galeria Arkadia')                     THEN 'Pasibus'
+                WHEN a.store_name IN ('Pizza Hut', 'Zapiekarony od Pizza Hut')                  THEN 'Pizza Hut'
+                WHEN a.store_name LIKE 'Domino%Pizza%'                                          THEN "Domino's Pizza"
+                WHEN a.store_name LIKE '%Burger King%'                                          THEN 'Burger King'
+                WHEN a.store_name IN ('MAX Premium Burgers', 'Zielone Menu z MAX')              THEN 'MAX Premium Burgers'
+            END AS normalized_store_name,
             a.email,
             a.team,
             a.iso_year,
@@ -1060,7 +983,6 @@ function runQuery_BC_YTD_YoY() {
             e.total_ops_orders,
             p.total_discounts_partner_funded
         FROM orders_ytd a
-        LEFT JOIN store_name_mapping m ON a.store_name = m.store_name
         LEFT JOIN gmv_ytd b    ON a.store_name = b.store_name AND a.iso_year = b.iso_year
         LEFT JOIN ads_ytd c    ON a.store_name = c.store_name AND a.iso_year = c.iso_year
         LEFT JOIN ops_ytd e    ON a.store_name = e.store_name AND a.iso_year = e.iso_year
@@ -1068,8 +990,7 @@ function runQuery_BC_YTD_YoY() {
     ),
 
     combined_results AS (
-
-        -- SEKCJA 1: 8 kluczowych partnerów (NOWA logika)
+        -- SEKCJA 1: 8 kluczowych partnerów
         SELECT
             normalized_store_name AS store_name,
             'aggregated@glovo.com' AS email,
@@ -1088,74 +1009,47 @@ function runQuery_BC_YTD_YoY() {
 
         UNION ALL
 
-        -- SEKCJA 2: Pozostałe story (STARA logika)
+        -- SEKCJA 2: Pozostałe Big Chain
         SELECT
-            store_name,
-            email,
-            team,
-            CONCAT('YTD_', CAST(iso_year AS STRING)) AS period,
-            total_purchase,
-            orders,
-            AOV,
-            dhegmv,
-            ads_revenue,
-            COALESCE(sum_cancelled / NULLIF(total_ops_orders, 0), 0) AS cdtp,
+            store_name, email, team,
+            CONCAT('YTD_', CAST(iso_year AS STRING)),
+            total_purchase, orders, AOV, dhegmv, ads_revenue,
+            COALESCE(sum_cancelled / NULLIF(total_ops_orders, 0), 0),
             total_discounts_partner_funded
         FROM base_data
-        WHERE team = 'Big Chain'
-          AND normalized_store_name IS NULL
+        WHERE team = 'Big Chain' AND normalized_store_name IS NULL
 
         UNION ALL
 
-        -- SEKCJA 3: TOTAL BIG CHAINS (bez duplikatów)
+        -- SEKCJA 3: TOTAL BIG CHAINS
         SELECT
-            'TOTAL BIG CHAINS' AS store_name,
-            'aggregated@glovo.com' AS email,
-            'Big Chain' AS team,
-            CONCAT('YTD_', CAST(iso_year AS STRING)) AS period,
-            SUM(total_purchase) AS total_purchase,
-            SUM(orders) AS orders,
-            SUM(total_purchase) / NULLIF(SUM(orders), 0) AS AOV,
-            SUM(dhegmv) AS dhegmv,
-            SUM(ads_revenue) AS ads_revenue,
-            COALESCE(SUM(sum_cancelled) / NULLIF(SUM(total_ops_orders), 0), 0) AS cdtp,
-            SUM(total_discounts_partner_funded) AS total_discounts_partner_funded
+            'TOTAL BIG CHAINS', 'aggregated@glovo.com', 'Big Chain',
+            CONCAT('YTD_', CAST(iso_year AS STRING)),
+            SUM(total_purchase), SUM(orders),
+            SUM(total_purchase) / NULLIF(SUM(orders), 0),
+            SUM(dhegmv), SUM(ads_revenue),
+            COALESCE(SUM(sum_cancelled) / NULLIF(SUM(total_ops_orders), 0), 0),
+            SUM(total_discounts_partner_funded)
         FROM base_data
-        WHERE normalized_store_name IS NOT NULL
-           OR (team = 'Big Chain' AND normalized_store_name IS NULL)
+        WHERE normalized_store_name IS NOT NULL OR team = 'Big Chain'
         GROUP BY iso_year
 
         UNION ALL
 
-        -- SEKCJA 4: TOTAL PL (wszystkie story Food w PL)
+        -- SEKCJA 4: TOTAL PL
         SELECT
-            'TOTAL PL' AS store_name,
-            'aggregated@glovo.com' AS email,
-            'PL' AS team,
-            CONCAT('YTD_', CAST(iso_year AS STRING)) AS period,
-            SUM(total_purchase) AS total_purchase,
-            SUM(orders) AS orders,
-            SUM(total_purchase) / NULLIF(SUM(orders), 0) AS AOV,
-            SUM(dhegmv) AS dhegmv,
-            SUM(ads_revenue) AS ads_revenue,
-            COALESCE(SUM(sum_cancelled) / NULLIF(SUM(total_ops_orders), 0), 0) AS cdtp,
-            SUM(total_discounts_partner_funded) AS total_discounts_partner_funded
+            'TOTAL PL', 'aggregated@glovo.com', 'PL',
+            CONCAT('YTD_', CAST(iso_year AS STRING)),
+            SUM(total_purchase), SUM(orders),
+            SUM(total_purchase) / NULLIF(SUM(orders), 0),
+            SUM(dhegmv), SUM(ads_revenue),
+            COALESCE(SUM(sum_cancelled) / NULLIF(SUM(total_ops_orders), 0), 0),
+            SUM(total_discounts_partner_funded)
         FROM base_data
         GROUP BY iso_year
     )
 
-    SELECT
-        store_name,
-        email,
-        team,
-        period,
-        total_purchase,
-        orders,
-        AOV,
-        dhegmv,
-        ads_revenue,
-        cdtp,
-        total_discounts_partner_funded
+    SELECT *
     FROM combined_results
     ORDER BY period DESC, store_name;
   `;
